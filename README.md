@@ -1,35 +1,45 @@
 # Digi-Key ProductSearch for pi and Claude Code
 
-A small Digi-Key ProductSearch v4 client and CLI, with a pi extension and an MCP
-server for Claude Code. Both agents share one tool definition
-(`lib/tool.mjs`) and one skill. The client and CLI have no dependencies. The MCP
-server needs `@modelcontextprotocol/sdk`. The tool implements the repeated keyword-search workflow:
+A small Digi-Key ProductSearch v4 client, CLI, pi extension and MCP server, with
+two entry points:
 
-1. Search broadly by keyword.
-2. Read the `filterOptions` Digi-Key returns.
-3. Re-search with manufacturer/status/packaging/category/series/parametric
-   filter IDs from that response.
-4. Repeat until the shortlist is small enough.
+| Tool | Use when | Backed by |
+|---|---|---|
+| `digikey_part` | the request names a part number | `ProductDetails` |
+| `digikey_search` | the request describes a family | `KeywordSearch` |
 
-The companion skill, `digikey-part-search`, teaches the model that loop and sets
-the ground rules below.
+Names, never ids: manufacturers and `specs` are matched against the search
+inside the client. `digikey_part` distinguishes "not in the catalogue" from
+"exists but obsolete / out of stock / marketplace only"; `digikey_search`
+explains an empty result instead of reporting "0 matches".
+
+Both hosts share one tool definition (`lib/tool.mjs`, plain JSON Schema) and one
+skill. The client and CLI have no dependencies; the MCP server needs
+`@modelcontextprotocol/sdk`.
+
+The companion skill, `digikey-part-search`, teaches the model both recipes and
+sets the ground rules below.
 
 ## Ground rules
 
-- **No marketplace.** Every search forces
-  `MarketPlaceFilter: "ExcludeMarketPlace"`.
-- **No out-of-stock parts.** Every search requests `InStock` and a minimum
-  available quantity of at least 1, then verifies stock locally.
+- **No marketplace.** Searches force
+  `MarketPlaceFilter: "ExcludeMarketPlace"`; marketplace-only parts are reported
+  by `digikey_part` but never returned as candidates.
+- **No out-of-stock parts.** Searches request `InStock` with a minimum available
+  quantity of at least 1, then verify stock locally.
 - **No obsolete / discontinued / EOL / last-time-buy parts.** These are removed
-  from the normalized results.
+  from search results and reported as an `exclusion` by `digikey_part`.
 - **NRND is kept and flagged.** "Not For New Designs" parts are returned with
   `nrnd: true`, product warnings, and an aggregate warning so the agent must
   call them out.
 - **Low or no MOQ.** Every product reports `minimumOrderQuantity`. MOQ above 10
-  is warned by default. Use `maxMoq` for a hard limit.
+  is warned by default. Use `maxMoq` for a hard limit (CLI/lib only).
+- **Empty results are diagnosed.** When nothing survives, one extra search runs
+  with the stock, status and marketplace constraints relaxed. Its results are
+  reported as exclusions (MPN, status, stock, reason) and never as candidates.
 
 KeywordSearch returns **StandardPricing only**; MyPricing is not available from
-this endpoint.
+that endpoint.
 
 ## Install
 
@@ -90,7 +100,8 @@ Claude Code copies the plugin into its cache without `node_modules`. The first
 server start runs `npm install` in that copy, so it needs `npm` and registry
 access once. The server reads the same `DIGIKEY_*` variables, so export them in
 the shell that starts Claude Code. Check the server with `/mcp`. Claude Code
-names the tool `mcp__plugin_digikey-search_digikey__digikey_search`.
+names the tools `mcp__plugin_digikey-search_digikey__digikey_search` and
+`mcp__plugin_digikey-search_digikey__digikey_part`.
 
 Remove it with `./install.sh --uninstall --claude --no-extension --no-cli`.
 
@@ -107,10 +118,10 @@ Optional variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DIGIKEY_ACCOUNT_ID` | unset | Account ID for endpoints that support MyPricing; not used by KeywordSearch |
+| `DIGIKEY_ACCOUNT_ID` | unset | Account ID for endpoints that support MyPricing |
 | `DIGIKEY_SITE` | `US` | Locale site (`US`, `UK`, `DE`, …) |
 | `DIGIKEY_LANGUAGE` | `en` | Locale language |
-| `DIGIKEY_CURRENCY` | `USD` | Pricing currency |
+| `DIGIKEY_CURRENCY` | `USD` | Pricing currency (three-letter code, e.g. `AUD`) |
 | `DIGIKEY_SANDBOX` | off | `1`/`true` selects `sandbox-api.digikey.com` |
 | `DIGIKEY_API_HOST` | off | Explicit host override |
 | `DIGIKEY_TIMEOUT_MS` | `30000` | Request timeout |
@@ -121,120 +132,133 @@ Get credentials and subscribe the app to the **Product Information v4** API at
 ## CLI
 
 ```bash
-digikey-search --keywords "ceramic capacitor" --limit 10 --format text
-digikey-search --keywords "audio codec" --min-qty 100 --sort QuantityAvailable
-digikey-search --keywords "audio codec" --manufacturer-id 296 --limit 20
-digikey-search --keywords "ceramic capacitor" --parameter '14=74515' --parameter-category 60
-digikey-search --keywords "ceramic capacitor" --format text --show-parameter-ids
+digikey-search part TLV62569DBVR
+digikey-search part CR2032 --manufacturer Murata
+digikey-search --keywords "ceramic capacitor" --manufacturer KEMET \
+    --spec "Capacitance=10 µF" --spec "Voltage - Rated=25V"
+digikey-search --keywords "audio codec" --spec "Interface=SPI" --format text
 digikey-search --request request.json
 digikey-search --help
 ```
 
-The default output is normalized JSON. `--format text` prints the same readable
-summary the pi tool uses. `--show-parameter-ids` adds `parameterId`/`valueId` to
-each product's text `params:` line. `--raw` prints the unmodified Digi-Key
-response.
+The default output is normalized JSON. `--format text` prints the readable
+summary the pi tool uses. `--show-parameter-ids` switches the text filter summary
+back to ids for debugging. `--raw` prints the unmodified Digi-Key response.
 
-When Digi-Key returns no `filterOptions.parameters` (common for broad keyword
-searches), the normalized response includes `productParameterHints` derived from
-`products[].parameters`. They use the same parameter/value ID namespace as the
-website filters. Use a **child category**, not a parent category, for
-`parameterCategoryId`; parent categories are rejected by the API. Product
-`category.childCategories` exposes those child IDs.
+`part` returns `found`, `exclusion` (`obsolete`, `outOfStock`, `marketplace`, or
+`null`) and the full normalized product. A 404 is `found: false`, not an error.
 
-`--request` reads a JSON input object, for example:
+Searches accept `--spec NAME=VALUE[,VALUE...]` and `--manufacturer NAME`
+repeatably. A name or value that does not exist is rejected with the valid list,
+and no search request is sent. Ids from a previous response are still accepted
+(`--manufacturer-id`, `--parameter`, `--parameter-category`) for scripting.
+
+`--request` reads a JSON input object:
 
 ```json
 {
-  "keywords": "audio codec",
+  "keywords": "ceramic capacitor",
+  "manufacturer": "KEMET",
+  "specs": {
+    "Capacitance": "10 µF",
+    "Voltage - Rated": ["25V", "50V"]
+  },
   "limit": 20,
-  "manufacturerIds": ["296", "584"],
-  "parameters": [
-    { "parameterId": 1234, "valueIds": ["5678"] }
-  ],
-  "parameterCategoryId": "52",
-  "minQuantityAvailable": 100,
-  "maxMoq": 10,
   "sortField": "QuantityAvailable",
   "sortOrder": "Descending"
 }
 ```
 
-Filter IDs must come from a previous response. Never invent them.
+## Tools
 
-## Tool
+pi and the MCP server register the same two tools from `lib/tool.mjs`. In pi
+they are direct tools and also callable from codemode as
+`tools.digikey_search(...)` and `tools.digikey_part(...)`; over MCP they are
+the tools listed above.
 
-pi and the MCP server both register `digikey_search` from `lib/tool.mjs`. In pi it
-is a normal direct tool and is also callable from codemode as
-`tools.digikey_search(...)`.
+### `digikey_part`
 
 ```json
+{ "number": "TLV62569DBVR" }
+{ "number": "CR2032", "manufacturer": "Murata" }
+```
+
+Returns status, stock, MOQ, price breaks, package types, parameters, RoHS,
+datasheet/product links, and an `exclusion` reason when the part is not
+recommendable. Returns `found: false` and a "not in the catalogue" hint when the
+number does not exist for the configured site — retrying with suffix variants
+cannot help.
+
+### `digikey_search`
+
+```json
+{ "keywords": "ceramic capacitor" }
 {
-  "keywords": "audio codec",
-  "limit": 20,
-  "manufacturerIds": ["<id from filterOptions.manufacturers>"],
-  "parameters": [
-    { "parameterId": 1234, "valueIds": ["<id from filterOptions.parameters[].values>"] }
-  ],
-  "parameterCategoryId": "<category id>"
+  "keywords": "ceramic capacitor",
+  "manufacturer": "KEMET",
+  "specs": { "Capacitance": "10 µF", "Voltage - Rated": ["25V", "50V"] }
 }
 ```
 
-The tool returns:
+| Field | Meaning |
+|---|---|
+| `keywords` | broad family/category text, ≤250 characters |
+| `specs` | name → value(s); OR within a spec, AND across specs |
+| `manufacturer` | manufacturer name, resolved against the search |
+| `sort` | `stock` (default), `price`, or `relevance` |
+| `limit` | 1–50, default 20 |
+
+Spec and manufacturer names are resolved against a seed search, so the caller
+never carries ids. Unresolvable names fail with the valid list.
+
+The response contains:
 
 - `products` / `exactMatches` — normalized parts with status, NRND, stock, MOQ,
   price, parameters, package types, URLs, and warnings
-- `filterOptions` — manufacturers, statuses, packaging, series, categories, and
-  parametric filters with the IDs for the next request
-- `productParameterHints` — fallback parameter/value IDs derived from returned
-  products when `filterOptions.parameters` is empty, including child-category
-  candidates for `parameterCategoryId`
-- `appliedParametricFilters`
-- `filteredOut` — counts of marketplace/out-of-stock/obsolete/high-MOQ parts
-  removed locally
-- `warnings` — aggregate NRND, MOQ, and ground-rule notices
+- `specsApplied` — the names and values that were resolved
+- `diagnosis` — when nothing survived: `excluded[]` (MPN, Digi-Key part number,
+  status, stock, reason) plus the relaxed pass that produced it
+- `filterOptions` / `productParameterHints` — the full filter set, for codemode
+- `filteredOut`, `warnings` — aggregate ground-rule notices
 
-The text output is a compact summary. It prints product-derived filter hints
-when Digi-Key does not return parametric filter options. Pass
-`showParameterIds: true` to include parameter/value IDs on each product's text
-`params:` line. The full structured object is returned in `structuredContent`,
-so codemode scripts and MCP clients can search every filter value without
-raising display limits.
+The text output lists the specs that would narrow the search by name. The full
+structured object is in `structuredContent`.
 
 ### Codemode example
 
 ```js
-const first = await tools.digikey_search({ keywords: "audio codec", limit: 20 });
-const voltage = first.filterOptions.parameters.find((p) => /voltage/i.test(p.parameterName));
-const ti = first.filterOptions.manufacturers.find((m) => /Texas Instruments/i.test(m.name));
-const refined = await tools.digikey_search({
-  keywords: "audio codec",
-  manufacturerIds: [ti.id],
-  parameters: [{ parameterId: voltage.parameterId, valueIds: [voltage.values[0].valueId] }],
-  parameterCategoryId: first.filterOptions.topCategories[0]?.category?.categoryId,
+const detail = await tools.digikey_part({ number: "TLV62569DBVR" });
+if (!detail.found) return detail.hint;
+
+const shortlist = await tools.digikey_search({
+  keywords: "ceramic capacitor",
+  manufacturer: "KEMET",
+  specs: { "Capacitance": "10 µF", "Voltage - Rated": "25V" },
+  limit: 10,
 });
-return refined.products;
+return shortlist.products.map((p) => ({
+  mpn: p.manufacturerPartNumber,
+  stock: p.quantityAvailable,
+  moq: p.minimumOrderQuantity,
+}));
 ```
 
 ## Skill
 
 `skills/digikey-part-search/SKILL.md` describes:
 
-- the initial-search → read-filter-options → add-parameters loop
-- how to map manufacturer/status/packaging/category/series/parametric constraints
-- how to handle range filters and missing filter values
+- which tool to use for a part number versus a family
+- how to narrow with named specs and how to read a rejected name/value
+- how to report an exclusion and a diagnosis
 - the ground rules and NRND/MOQ reporting requirements
-- the `DKProblemDetails` errors returned by KeywordSearch
-- worked examples: a 50 V high-availability capacitor and a 192 kHz SPI codec
-  from TI or Analog Devices
+- the `DKProblemDetails` errors
 
-Load it explicitly with `/skill:digikey-part-search` in pi or
-`/digikey-search:digikey-part-search` in Claude Code, or let the agent select it
-for a multi-constraint part request.
+Load it explicitly with `/skill:digikey-part-search`, or let pi select it for a
+part request.
 
 ## Errors
 
-KeywordSearch returns `DKProblemDetails`:
+The API returns `DKProblemDetails`:
 
 ```json
 {
@@ -250,10 +274,10 @@ KeywordSearch returns `DKProblemDetails`:
 
 | Status | Meaning | Handling |
 |---|---|---|
-| 400 | Bad Request — invalid/malformed input | Check keywords length, limit 1-50, offset, and filter IDs from a previous response |
+| 400 | Bad Request — invalid/malformed input | Check keywords length, limit 1-50, offset, and filter ids |
 | 401 | Unauthorized — expired token or invalid Client Id/subscription | Check env credentials, v4 subscription, sandbox vs production |
 | 403 | Forbidden | App lacks access to the API/locale/resource |
-| 404 | Not Found | Check endpoint/resource |
+| 404 | Not Found | For `digikey_part`: the number is not in the catalogue |
 | 429 | Too Many Requests | Honor `Retry-After`, back off, reuse previous results |
 | 500 | Unhandled server error | Retry later; report `correlationId` |
 | 503 | Service Unavailable | Retry with backoff |
@@ -268,23 +292,23 @@ API/network.
 ## Development
 
 ```bash
-npm install --omit=peer
+npm install --omit=peer   # @modelcontextprotocol/sdk, for the MCP tests
 npm test
 npm run check
 ./install.sh --agent-dir /tmp/pi-agent --bin-dir /tmp/pi-bin
 ```
 
-`--omit=peer` skips the pi packages, which pi provides at runtime.
-
 Tests use a mocked `fetch`; no API credentials or network access are required.
+The MCP tests drive `mcp/server.mjs` over an in-memory transport, so the shared
+schemas and tool registration are covered without a live server.
 
 ## Layout
 
 ```text
-lib/digikey.mjs        shared client, normalizer, CLI
-lib/tool.mjs           shared digikey_search definition: schemas, description, run
+lib/digikey.mjs        shared client, resolution, diagnosis, formatter, CLI
+lib/tool.mjs           shared tool definitions: schemas, description, run
 bin/digikey-search     executable CLI
-extensions/digikey.ts  pi tool registration
+extensions/digikey.ts  pi tool registration (digikey_part, digikey_search)
 index.ts               extension entry point for symlinked installs
 mcp/server.mjs         MCP server (stdio)
 mcp/start.sh           plugin launcher, installs dependencies on first start

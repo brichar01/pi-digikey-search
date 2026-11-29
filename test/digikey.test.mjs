@@ -2,18 +2,21 @@ import assert from "node:assert/strict";
 import { beforeEach, describe, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { createServer } from "../mcp/server.mjs";
 import {
   DigiKeyApiError,
   DigiKeyConfigError,
   DigiKeyInputError,
   buildKeywordRequest,
   clearTokenCache,
+  formatProductDetail,
   formatSearchText,
   resolveConfig,
+  resolveManufacturerId,
   runCli,
   searchKeyword,
+  searchProductDetails,
 } from "../lib/digikey.mjs";
-import { createServer } from "../mcp/server.mjs";
 
 const ENV = {
   DIGIKEY_CLIENT_ID: "client-id",
@@ -145,11 +148,20 @@ function keywordResponse(products = [product()], overrides = {}) {
   };
 }
 
-function makeFetch({ searchResponse = keywordResponse(), searchStatus = 200, searchHeaders = {}, tokenStatus = 200 } = {}) {
+function makeFetch({
+  searchResponse = keywordResponse(),
+  searchResponses,
+  searchStatus = 200,
+  searchHeaders = {},
+  tokenStatus = 200,
+  productDetails = {},
+} = {}) {
   const calls = [];
+  let searchIndex = 0;
   const fetchImpl = async (url, init = {}) => {
-    calls.push({ url: String(url), init });
-    if (String(url).includes("/v1/oauth2/token")) {
+    const target = String(url);
+    calls.push({ url: target, init });
+    if (target.includes("/v1/oauth2/token")) {
       if (tokenStatus !== 200) {
         return jsonResponse(
           { error: "invalid_client", error_description: "Invalid client credentials" },
@@ -158,7 +170,18 @@ function makeFetch({ searchResponse = keywordResponse(), searchStatus = 200, sea
       }
       return jsonResponse({ access_token: "test-token", token_type: "Bearer", expires_in: 600 });
     }
-    return jsonResponse(searchResponse, { status: searchStatus, headers: searchHeaders });
+    if (target.includes("/productdetails")) {
+      const key = Object.keys(productDetails).find((entry) =>
+        target.includes(`/${encodeURIComponent(entry)}/productdetails`),
+      );
+      const detail = productDetails[key ?? "default"] ?? { status: 404, body: {} };
+      return jsonResponse(detail.body ?? {}, { status: detail.status ?? 200 });
+    }
+    const response = searchResponses
+      ? searchResponses[Math.min(searchIndex, searchResponses.length - 1)]
+      : searchResponse;
+    searchIndex += 1;
+    return jsonResponse(response, { status: searchStatus, headers: searchHeaders });
   };
   return { calls, fetchImpl };
 }
@@ -535,6 +558,436 @@ describe("CLI", () => {
   });
 });
 
+function obsoleteProduct(overrides = {}) {
+  return product({
+    ManufacturerProductNumber: "OLD-1",
+    ProductStatus: { Id: 3, Status: "Obsolete" },
+    QuantityAvailable: 0,
+    ProductVariations: [
+      {
+        DigiKeyProductNumber: "OLD-1-ND",
+        PackageType: { Id: 1, Name: "Cut Tape" },
+        StandardPricing: [{ BreakQuantity: 1, UnitPrice: 1, TotalPrice: 1 }],
+        MarketPlace: false,
+        QuantityAvailableforPackageType: 0,
+        MinimumOrderQuantity: 1,
+      },
+    ],
+    ...overrides,
+  });
+}
+
+function marketplaceProduct(overrides = {}) {
+  return product({
+    ManufacturerProductNumber: "MKT-ONLY",
+    QuantityAvailable: 500,
+    ProductVariations: [
+      {
+        DigiKeyProductNumber: "MKT-ONLY-ND",
+        PackageType: { Id: 1, Name: "Cut Tape" },
+        StandardPricing: [{ BreakQuantity: 1, UnitPrice: 3, TotalPrice: 3 }],
+        MarketPlace: true,
+        QuantityAvailableforPackageType: 500,
+        MinimumOrderQuantity: 1,
+      },
+    ],
+    ...overrides,
+  });
+}
+
+function detailsResponse(rawProduct) {
+  return {
+    SearchLocaleUsed: { Site: "US", Language: "en", Currency: "USD" },
+    Product: rawProduct,
+  };
+}
+
+describe("part lookup", () => {
+  beforeEach(() => clearTokenCache());
+
+  test("looks up one part and reports stock, price breaks and links", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      productDetails: { PCM1860: { body: detailsResponse(product()) } },
+    });
+
+    const result = await searchProductDetails("PCM1860", { env: ENV, fetchImpl });
+
+    assert.equal(calls.length, 2);
+    assert.equal(
+      calls[1].url,
+      "https://api.digikey.com/products/v4/search/PCM1860/productdetails",
+    );
+    assert.equal(calls[1].init.method, "GET");
+    assert.equal(calls[1].init.headers.Authorization, "Bearer test-token");
+    assert.equal(calls[1].init.headers["X-DIGIKEY-Locale-Site"], "US");
+
+    assert.equal(result.found, true);
+    assert.equal(result.exclusion, null);
+    assert.equal(result.product.quantityAvailable, 1000);
+    assert.equal(result.product.priceBreaks[0].unitPrice, 4.2);
+
+    const text = formatProductDetail(result);
+    assert.match(text, /296-1234-ND — Texas Instruments PCM1860/);
+    assert.match(text, /in stock, not marketplace, not obsolete/);
+    assert.match(text, /price: USD 4.20 @1/);
+    assert.match(text, /datasheet: https:\/\/example.com\/datasheet.pdf/);
+  });
+
+  test("reports an obsolete part as excluded, not as missing", async () => {
+    const { fetchImpl } = makeFetch({
+      productDetails: { "GRM21BR71A475KA73L": { body: detailsResponse(obsoleteProduct()) } },
+    });
+    const result = await searchProductDetails("GRM21BR71A475KA73L", { env: ENV, fetchImpl });
+
+    assert.equal(result.found, true);
+    assert.equal(result.exclusion, "obsolete");
+    assert.equal(result.product.quantityAvailable, 0);
+    assert.match(formatProductDetail(result), /EXCLUDED BY GROUND RULES: obsolete/);
+  });
+
+  test("reports a marketplace-only part as excluded", async () => {
+    const { fetchImpl } = makeFetch({
+      productDetails: { "MKT-ONLY": { body: detailsResponse(marketplaceProduct()) } },
+    });
+    const result = await searchProductDetails("MKT-ONLY", { env: ENV, fetchImpl });
+
+    assert.equal(result.found, true);
+    assert.equal(result.exclusion, "marketplace");
+    assert.match(formatProductDetail(result), /EXCLUDED BY GROUND RULES: marketplace/);
+  });
+
+  test("reports a 404 as not found without throwing", async () => {
+    const { fetchImpl } = makeFetch({
+      productDetails: {
+        "XAL4020-222MEB": {
+          status: 404,
+          body: { title: "Not Found", status: 404, detail: "Requested Product not found" },
+        },
+      },
+    });
+    const result = await searchProductDetails("XAL4020-222MEB", { env: ENV, fetchImpl });
+
+    assert.equal(result.found, false);
+    assert.equal(result.reason, "notFound");
+    assert.equal(result.product, null);
+
+    const text = formatProductDetail(result);
+    assert.match(text, /XAL4020-222MEB — not in the Digi-Key catalogue \(site=US/);
+    assert.match(text, /Suffix variants will not match/);
+  });
+
+  test("resolves a manufacturer name for an ambiguous MPN", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      productDetails: { PCM1860: { body: detailsResponse(product()) } },
+    });
+
+    const manufacturerId = await resolveManufacturerId("PCM1860", "texas instruments", {
+      env: ENV,
+      fetchImpl,
+    });
+    assert.equal(manufacturerId, "296");
+
+    await searchProductDetails("PCM1860", { env: ENV, fetchImpl, manufacturerId });
+    assert.match(calls[2].url, /\?manufacturerId=296$/);
+  });
+});
+
+describe("spec resolution", () => {
+  beforeEach(() => clearTokenCache());
+
+  test("resolves spec and manufacturer names to ids", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      searchResponses: [keywordResponse(), keywordResponse()],
+    });
+
+    const result = await searchKeyword(
+      {
+        keywords: "audio codec",
+        manufacturer: "texas instruments",
+        specs: { "Voltage - Rated": ["50 V"], interface: "spi" },
+      },
+      { env: ENV, fetchImpl },
+    );
+
+    assert.equal(calls.length, 3);
+    const seed = JSON.parse(calls[1].init.body);
+    assert.equal(seed.Limit, 50);
+    assert.equal(seed.FilterOptionsRequest.ParameterFilterRequest, undefined);
+    assert.equal(seed.FilterOptionsRequest.ManufacturerFilter, undefined);
+
+    const final = JSON.parse(calls[2].init.body);
+    assert.deepEqual(final.FilterOptionsRequest.ManufacturerFilter, [{ Id: "296" }]);
+    assert.deepEqual(final.FilterOptionsRequest.ParameterFilterRequest, {
+      ParameterFilters: [
+        { ParameterId: 43, FilterValues: [{ Id: "50" }] },
+        { ParameterId: 42, FilterValues: [{ Id: "10" }] },
+      ],
+      CategoryFilter: { Id: "60" },
+    });
+
+    assert.deepEqual(
+      result.response.specsApplied.map((entry) => entry.parameterName),
+      ["Voltage - Rated", "Interface"],
+    );
+    assert.match(
+      formatSearchText(result.response, { style: "spec" }),
+      /Specs applied: Voltage - Rated=50 V; Interface=spi/,
+    );
+  });
+
+  test("matches names and values regardless of case, spacing and micro sign", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      searchResponses: [keywordResponse(), keywordResponse()],
+    });
+    await searchKeyword(
+      { keywords: "audio codec", specs: { "voltage - rated": "50v" } },
+      { env: ENV, fetchImpl },
+    );
+    const final = JSON.parse(calls[2].init.body);
+    assert.deepEqual(final.FilterOptionsRequest.ParameterFilterRequest, {
+      ParameterFilters: [{ ParameterId: 43, FilterValues: [{ Id: "50" }] }],
+      CategoryFilter: { Id: "60" },
+    });
+  });
+
+  test("rejects an unknown value with the valid list and stops", async () => {
+    const { calls, fetchImpl } = makeFetch({ searchResponses: [keywordResponse()] });
+    await assert.rejects(
+      () =>
+        searchKeyword(
+          { keywords: "audio codec", specs: { "Voltage - Rated": "25V" } },
+          { env: ENV, fetchImpl },
+        ),
+      (error) => {
+        assert.ok(error instanceof DigiKeyInputError);
+        assert.match(error.message, /"Voltage - Rated" has no value "25V"/);
+        assert.match(error.message, /Valid: 50 V/);
+        return true;
+      },
+    );
+    assert.equal(calls.length, 2);
+  });
+
+  test("rejects an unknown parameter with the parameter list", async () => {
+    const { fetchImpl } = makeFetch({ searchResponses: [keywordResponse()] });
+    await assert.rejects(
+      () =>
+        searchKeyword(
+          { keywords: "audio codec", specs: { "Output Voltage": "3.3V" } },
+          { env: ENV, fetchImpl },
+        ),
+      (error) => {
+        assert.ok(error instanceof DigiKeyInputError);
+        assert.match(error.message, /"Output Voltage" is not a parameter of this search/);
+        assert.match(error.message, /Voltage - Rated/);
+        return true;
+      },
+    );
+  });
+
+  test("rejects an unknown manufacturer with the list", async () => {
+    const { fetchImpl } = makeFetch({ searchResponses: [keywordResponse()] });
+    await assert.rejects(
+      () => searchKeyword({ keywords: "audio codec", manufacturer: "Foo" }, { env: ENV, fetchImpl }),
+      (error) => {
+        assert.ok(error instanceof DigiKeyInputError);
+        assert.match(error.message, /No manufacturer matching "Foo"/);
+        assert.match(error.message, /Texas Instruments/);
+        return true;
+      },
+    );
+  });
+});
+
+describe("empty-result diagnosis", () => {
+  beforeEach(() => clearTokenCache());
+
+  test("explains what the ground rules excluded", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      searchResponses: [
+        keywordResponse([], { ProductsCount: 0 }),
+        keywordResponse([obsoleteProduct()], { ProductsCount: 1 }),
+      ],
+    });
+
+    const result = await searchKeyword(
+      { keywords: "GRM21BR71A475KA73L" },
+      { env: ENV, fetchImpl },
+    );
+
+    assert.equal(calls.length, 3);
+    const relaxed = JSON.parse(calls[2].init.body);
+    assert.deepEqual(relaxed.FilterOptionsRequest.SearchOptions, []);
+    assert.equal(relaxed.FilterOptionsRequest.MinimumQuantityAvailable, 0);
+    assert.equal(relaxed.FilterOptionsRequest.MarketPlaceFilter, "NoFilter");
+    assert.equal(relaxed.Limit, 50);
+
+    assert.equal(result.response.returnedProductCount, 0);
+    assert.equal(result.response.diagnosis.excluded[0].manufacturerPartNumber, "OLD-1");
+    assert.equal(result.response.diagnosis.excluded[0].reason, "obsolete");
+
+    const text = formatSearchText(result.response, { style: "spec" });
+    assert.match(text, /Diagnosis — nothing met the ground rules/);
+    assert.match(text, /OLD-1 \(OLD-1-ND\) — obsolete/);
+  });
+
+  test("says so when Digi-Key has no match at all", async () => {
+    const { fetchImpl } = makeFetch({
+      searchResponses: [
+        keywordResponse([], { ProductsCount: 0 }),
+        keywordResponse([], { ProductsCount: 0 }),
+      ],
+    });
+    const result = await searchKeyword({ keywords: "XAL4020-222MEB" }, { env: ENV, fetchImpl });
+
+    assert.deepEqual(result.response.diagnosis.excluded, []);
+    const text = formatSearchText(result.response, { style: "spec" });
+    assert.match(text, /no match at all/);
+    assert.match(text, /digikey_part/);
+  });
+
+  test("does not add a diagnosis when parts were returned", async () => {
+    const { calls, fetchImpl } = makeFetch();
+    const result = await searchKeyword({ keywords: "audio codec" }, { env: ENV, fetchImpl });
+    assert.equal(calls.length, 2);
+    assert.equal(result.response.diagnosis, undefined);
+  });
+});
+
+describe("CLI part and specs", () => {
+  beforeEach(() => clearTokenCache());
+
+  test("part mode prints a formatted lookup", async () => {
+    const { fetchImpl } = makeFetch({
+      productDetails: { PCM1860: { body: detailsResponse(product()) } },
+    });
+    let stdout = "";
+    let stderr = "";
+    const code = await runCli(["part", "PCM1860", "--format", "text"], {
+      env: ENV,
+      fetchImpl,
+      stdout: (text) => {
+        stdout += `${text}\n`;
+      },
+      stderr: (text) => {
+        stderr += `${text}\n`;
+      },
+    });
+
+    assert.equal(code, 0, stderr);
+    assert.match(stdout, /296-1234-ND — Texas Instruments PCM1860/);
+  });
+
+  test("--spec and --manufacturer are resolved before searching", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      searchResponses: [keywordResponse(), keywordResponse()],
+    });
+    let stderr = "";
+    const code = await runCli(
+      [
+        "--keywords",
+        "audio codec",
+        "--spec",
+        "Voltage - Rated=50V",
+        "--manufacturer",
+        "Texas Instruments",
+      ],
+      {
+        env: ENV,
+        fetchImpl,
+        stdout: () => {},
+        stderr: (text) => {
+          stderr += `${text}\n`;
+        },
+      },
+    );
+
+    assert.equal(code, 0, stderr);
+    const final = JSON.parse(calls[2].init.body);
+    assert.deepEqual(final.FilterOptionsRequest.ManufacturerFilter, [{ Id: "296" }]);
+    assert.deepEqual(final.FilterOptionsRequest.ParameterFilterRequest.ParameterFilters, [
+      { ParameterId: 43, FilterValues: [{ Id: "50" }] },
+    ]);
+  });
+});
+
+describe("spec edge cases", () => {
+  beforeEach(() => clearTokenCache());
+
+  test("accepts compound value names and comma-separated OR lists", async () => {
+    const base = keywordResponse();
+    const response = keywordResponse([product()], {
+      FilterOptions: {
+        ...base.FilterOptions,
+        ParametricFilters: [
+          {
+            Category: { Id: 52, Value: "Audio Codecs", ProductCount: 50 },
+            ParameterType: "String",
+            ParameterId: 405,
+            ParameterName: "Applications",
+            FilterValues: [
+              {
+                ProductCount: 5,
+                ValueId: "1",
+                ValueName: "Automotive, Bypass, Decoupling",
+                RangeFilterType: null,
+              },
+            ],
+          },
+          {
+            Category: { Id: 52, Value: "Audio Codecs", ProductCount: 50 },
+            ParameterType: "UnitOfMeasure",
+            ParameterId: 43,
+            ParameterName: "Voltage - Rated",
+            FilterValues: [
+              { ProductCount: 10, ValueId: "50", ValueName: "50 V", RangeFilterType: "Min" },
+              { ProductCount: 4, ValueId: "16", ValueName: "16 V", RangeFilterType: null },
+            ],
+          },
+        ],
+      },
+    });
+
+    const { calls, fetchImpl } = makeFetch({ searchResponses: [response, response] });
+    await searchKeyword(
+      {
+        keywords: "audio codec",
+        specs: {
+          Applications: "Automotive, Bypass, Decoupling",
+          "Voltage - Rated": "50V,16V",
+        },
+      },
+      { env: ENV, fetchImpl },
+    );
+
+    const final = JSON.parse(calls[2].init.body);
+    assert.deepEqual(final.FilterOptionsRequest.ParameterFilterRequest.ParameterFilters, [
+      { ParameterId: 405, FilterValues: [{ Id: "1" }] },
+      { ParameterId: 43, FilterValues: [{ Id: "50" }, { Id: "16" }] },
+    ]);
+  });
+
+  test("reports specs that match nothing without claiming the search is empty", async () => {
+    const { calls, fetchImpl } = makeFetch({
+      searchResponses: [keywordResponse(), keywordResponse([], { ProductsCount: 0 })],
+    });
+
+    const result = await searchKeyword(
+      { keywords: "audio codec", specs: { "Voltage - Rated": "50 V" } },
+      { env: ENV, fetchImpl },
+    );
+
+    // seed + final only: no relaxed diagnosis, because the seed proves the
+    // keywords match something.
+    assert.equal(calls.length, 3);
+    assert.equal(result.response.diagnosis, undefined);
+
+    const text = formatSearchText(result.response, { style: "spec" });
+    assert.match(text, /0 of 1 keyword match\(es\) fit the specs/);
+    assert.match(text, /Voltage - Rated=50 V/);
+  });
+});
+
 describe("MCP server", () => {
   beforeEach(() => clearTokenCache());
 
@@ -546,21 +999,29 @@ describe("MCP server", () => {
     return client;
   }
 
-  test("lists digikey_search with the shared schemas", async () => {
+  test("lists both tools with the shared schemas", async () => {
     const client = await connect({ env: ENV });
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((tool) => tool.name), ["digikey_search"]);
-    assert.deepEqual(tools[0].inputSchema.required, ["keywords"]);
-    assert.equal(tools[0].annotations.readOnlyHint, true);
+
+    assert.deepEqual(
+      tools.map((tool) => tool.name),
+      ["digikey_search", "digikey_part"],
+    );
+    const search = tools.find((tool) => tool.name === "digikey_search");
+    const part = tools.find((tool) => tool.name === "digikey_part");
+    assert.deepEqual(search.inputSchema.required, ["keywords"]);
+    assert.deepEqual(part.inputSchema.required, ["number"]);
+    assert.equal(search.annotations.readOnlyHint, true);
     await client.close();
   });
 
-  test("returns text and structured content that matches the output schema", async () => {
+  test("digikey_search returns text and structured content", async () => {
     const { calls, fetchImpl } = makeFetch();
     const client = await connect({ env: ENV, fetchImpl });
+
     const result = await client.callTool({
       name: "digikey_search",
-      arguments: { keywords: "codec", manufacturerIds: ["296"] },
+      arguments: { keywords: "codec" },
     });
 
     assert.equal(result.isError, undefined);
@@ -571,9 +1032,29 @@ describe("MCP server", () => {
     await client.close();
   });
 
+  test("digikey_part reports a lookup", async () => {
+    const { fetchImpl } = makeFetch({
+      productDetails: { PCM1860: { body: detailsResponse(product()) } },
+    });
+    const client = await connect({ env: ENV, fetchImpl });
+
+    const result = await client.callTool({
+      name: "digikey_part",
+      arguments: { number: "PCM1860" },
+    });
+
+    assert.equal(result.isError, undefined);
+    assert.match(result.content[0].text, /296-1234-ND/);
+    assert.equal(result.structuredContent.found, true);
+    await client.close();
+  });
+
   test("reports configuration errors as tool errors", async () => {
     const client = await connect({ env: {} });
-    const result = await client.callTool({ name: "digikey_search", arguments: { keywords: "codec" } });
+    const result = await client.callTool({
+      name: "digikey_search",
+      arguments: { keywords: "codec" },
+    });
     assert.equal(result.isError, true);
     assert.match(result.content[0].text, /DIGIKEY_CLIENT_ID/);
     await client.close();
